@@ -1,0 +1,9 @@
+[project]
+name = "daily-report-system"
+version = "0.1.0"
+description = "Auditable Daily Report Data Extraction and Management System"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

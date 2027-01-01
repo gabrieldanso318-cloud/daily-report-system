@@ -1,0 +1,16 @@
+# Python virtual environment and cache
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local secrets and runtime data
+.env
+data/dev.db
+data/dev.db-journal
+data/vault/*
+!data/vault/.gitkeep
+
+# OS / Editor files
+.DS_Store
+*.swp
