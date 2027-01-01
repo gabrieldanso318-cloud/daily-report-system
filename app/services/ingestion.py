@@ -1,14 +1,8 @@
-"""Vault-to-Staging ingestion service (Stage 2).
+"""Unified Vault-to-Staging ingestion service (Excel, Digital PDF, Scanned PDF).
 
-Flow:
-1. Validate facility exists.
-2. Run the registered extractor to read report date & Track A numerical items.
-3. Archive the untouched original file in `ImmutableFileVault`.
-4. Detect exact duplicates (same facility + same SHA-256 hash) without duplicating
-   staging rows; otherwise assign `revision_no = latest + 1` linked to prior doc.
-5. Persist every `DataLineage` receipt and `StagingExtraction` row (in
-   `PENDING_REVIEW` state — NOTHING enters the approved main tables yet!).
-6. Append an immutable `AuditLog` entry recording the upload.
+Persists:
+- Track A (`items`) -> `staging_extractions` + `data_lineage` (quarantined pending validation/review)
+- Track B (`notes`) -> `operational_notes` + `data_lineage` (verbatim word-for-word, locked forever)
 """
 
 from dataclasses import dataclass
@@ -22,12 +16,13 @@ from app.db.models import (
     DocumentStatus,
     Facility,
     FileType,
+    OperationalNote,
     ReviewStatus,
     SourceDocument,
     StagingExtraction,
 )
-from app.extractors.registry import get_extractor
-from app.services.audit import log_audit_event
+from app.extractors.registry import extract_report
+from app.services.audit import log_audit_event, sha256_text
 from app.vault.file_vault import ImmutableFileVault
 
 
@@ -37,6 +32,7 @@ class IngestionSummary:
 
     source_document_id: int
     facility_code: str
+    file_type: str
     report_date: str
     revision_no: int
     sha256_hash: str
@@ -44,10 +40,11 @@ class IngestionSummary:
     is_duplicate: bool
     canonical_staged_count: int
     cross_check_count: int
+    notes_stored_count: int
     warnings: list[str]
 
 
-def ingest_excel_report(
+def ingest_report(
     session: Session,
     vault: ImmutableFileVault,
     *,
@@ -56,7 +53,7 @@ def ingest_excel_report(
     uploaded_by_id: int | None = None,
     notes: str | None = None,
 ) -> IngestionSummary:
-    """Archive an Excel report and stage all extracted Track A numbers with lineage."""
+    """Archive any supported report (.xlsx, digital .pdf, scanned .pdf) and extract both tracks."""
     facility = session.scalar(select(Facility).where(Facility.code == facility_code))
     if facility is None:
         raise LookupError(f"Unknown facility code: '{facility_code}'. Seed or register it first.")
@@ -65,8 +62,7 @@ def ingest_excel_report(
     if not src.is_file():
         raise FileNotFoundError(f"Report file not found: {src}")
 
-    extractor = get_extractor(facility_code, FileType.XLSX)
-    extraction = extractor.extract(src)
+    file_type, extraction = extract_report(facility_code, src)
 
     # Archive the untouched original file using SHA-256 content addressing.
     stored = vault.store_file(src, extraction.report_date)
@@ -91,6 +87,7 @@ def ingest_excel_report(
         return IngestionSummary(
             source_document_id=existing_same_hash.id,
             facility_code=facility_code,
+            file_type=existing_same_hash.file_type.value,
             report_date=existing_same_hash.report_date.isoformat(),
             revision_no=existing_same_hash.revision_no,
             sha256_hash=stored.sha256_hash,
@@ -98,6 +95,7 @@ def ingest_excel_report(
             is_duplicate=True,
             canonical_staged_count=0,
             cross_check_count=0,
+            notes_stored_count=0,
             warnings=extraction.warnings,
         )
 
@@ -123,7 +121,7 @@ def ingest_excel_report(
         facility_id=facility.id,
         report_date=extraction.report_date,
         original_filename=src.name,
-        file_type=FileType.XLSX,
+        file_type=file_type,
         sha256_hash=stored.sha256_hash,
         vault_path=stored.relative_path,
         size_bytes=stored.size_bytes,
@@ -160,29 +158,67 @@ def ingest_excel_report(
         session.add(lineage_row)
         session.flush()
 
-        staging_row = StagingExtraction(
-            source_document_id=doc.id,
-            lineage_id=lineage_row.id,
-            target_table=item.target_table,
-            entity_key=item.entity_key,
-            metric_name=item.metric_name,
-            report_date=item.report_date,
-            value_numeric=item.value_numeric,
-            value_text=item.value_text,
-            unit_raw=item.unit_raw,
-            unit_standard=item.unit_standard,
-            value_standard=item.value_standard,
-            ocr_used=lin.ocr_used,
-            extraction_confidence=lin.extraction_confidence,
-            # Every row waits in Quarantine until Stage 3 Validation + Gate runs.
-            review_status=ReviewStatus.PENDING_REVIEW,
+        session.add(
+            StagingExtraction(
+                source_document_id=doc.id,
+                lineage_id=lineage_row.id,
+                target_table=item.target_table,
+                entity_key=item.entity_key,
+                metric_name=item.metric_name,
+                report_date=item.report_date,
+                value_numeric=item.value_numeric,
+                value_text=item.value_text,
+                unit_raw=item.unit_raw,
+                unit_standard=item.unit_standard,
+                value_standard=item.value_standard,
+                ocr_used=lin.ocr_used,
+                extraction_confidence=lin.extraction_confidence,
+                review_status=ReviewStatus.PENDING_REVIEW,
+            )
         )
-        session.add(staging_row)
-
         if item.target_table == "cross_check":
             cross_check_count += 1
         else:
             canonical_count += 1
+
+    # Track B: store verbatim operational descriptions untouched & fingerprinted.
+    notes_count = 0
+    for note in extraction.notes:
+        lin = note.lineage
+        lineage_row = DataLineage(
+            source_document_id=doc.id,
+            location_type=lin.location_type,
+            sheet_name=lin.sheet_name,
+            cell_ref=lin.cell_ref,
+            page_number=lin.page_number,
+            table_name=lin.table_name,
+            row_index=lin.row_index,
+            col_index=lin.col_index,
+            bbox_json=lin.bbox_json,
+            raw_value_text=lin.raw_value_text,
+            raw_unit=lin.raw_unit,
+            formula_text=lin.formula_text,
+            ocr_used=lin.ocr_used,
+            extraction_confidence=lin.extraction_confidence,
+        )
+        session.add(lineage_row)
+        session.flush()
+
+        session.add(
+            OperationalNote(
+                facility_id=facility.id,
+                report_date=note.report_date,
+                source_document_id=doc.id,
+                lineage_id=lineage_row.id,
+                category=note.category,
+                section_name=note.section_name,
+                well_name=note.well_name,
+                equipment_tag=note.equipment_tag,
+                raw_text=note.raw_text,
+                sha256_text=sha256_text(note.raw_text),
+            )
+        )
+        notes_count += 1
 
     log_audit_event(
         session,
@@ -192,21 +228,24 @@ def ingest_excel_report(
         actor_user_id=uploaded_by_id,
         source_document_id=doc.id,
         reason=(
-            f"Extracted via {extraction.extractor_name}: "
-            f"{canonical_count} canonical items, {cross_check_count} cross-checks"
+            f"Extracted ({file_type.value}) via {extraction.extractor_name}: "
+            f"{canonical_count} canonical, {cross_check_count} cross-checks, {notes_count} verbatim notes"
         ),
         after={
             "filename": src.name,
+            "file_type": file_type.value,
             "sha256": stored.sha256_hash,
             "revision_no": next_rev,
             "canonical_count": canonical_count,
             "cross_check_count": cross_check_count,
+            "notes_count": notes_count,
         },
     )
 
     return IngestionSummary(
         source_document_id=doc.id,
         facility_code=facility_code,
+        file_type=file_type.value,
         report_date=extraction.report_date.isoformat(),
         revision_no=next_rev,
         sha256_hash=stored.sha256_hash,
@@ -214,5 +253,26 @@ def ingest_excel_report(
         is_duplicate=False,
         canonical_staged_count=canonical_count,
         cross_check_count=cross_check_count,
+        notes_stored_count=notes_count,
         warnings=extraction.warnings,
+    )
+
+
+def ingest_excel_report(
+    session: Session,
+    vault: ImmutableFileVault,
+    *,
+    facility_code: str,
+    source_path: Path,
+    uploaded_by_id: int | None = None,
+    notes: str | None = None,
+) -> IngestionSummary:
+    """Backward-compatible wrapper around `ingest_report`."""
+    return ingest_report(
+        session,
+        vault,
+        facility_code=facility_code,
+        source_path=source_path,
+        uploaded_by_id=uploaded_by_id,
+        notes=notes,
     )

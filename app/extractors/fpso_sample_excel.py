@@ -25,7 +25,8 @@ from openpyxl.cell.cell import Cell
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-from app.extractors.base import ExtractedItem, ExtractionResult, LineageInfo
+from app.extractors.base import ExtractedItem, ExtractedNote, ExtractionResult, LineageInfo
+from app.extractors.text_categorizer import categorize_note
 
 # Maps exact `Daily Data` column header prefixes to standardized metric names & units.
 _DAILY_DATA_COLUMNS: dict[str, tuple[str, str]] = {
@@ -394,6 +395,19 @@ class SampleFPSOExcelExtractor:
                     ),
                 )
             )
+            # Track B: preserve verbatim operational note text in column D untouched.
+            note_val = ws_val.cell(r, 4).value
+            if note_val is not None and str(note_val).strip():
+                raw_note = str(note_val)
+                result.notes.append(
+                    ExtractedNote(
+                        category=categorize_note(raw_note, default_category="general"),
+                        section_name=f"{ws_val.title} Summary ({ws_val.cell(r, 1).value})",
+                        report_date=result.report_date,
+                        raw_text=raw_note,
+                        lineage=_build_lineage(ws_val, ws_frm, r, 4, table_name=f"{table_name}_notes"),
+                    )
+                )
 
     def _extract_oil_wells(
         self, ws_val: Worksheet, ws_frm: Worksheet, result: ExtractionResult
@@ -488,6 +502,20 @@ class SampleFPSOExcelExtractor:
                         ),
                     )
                 )
+                if icv_cell.value is not None and str(icv_cell.value).strip():
+                    result.notes.append(
+                        ExtractedNote(
+                            category="operating_setting",
+                            section_name="Production Wells (Zonal ICV Position)",
+                            report_date=result.report_date,
+                            raw_text=str(icv_cell.value),
+                            well_name=well_name,
+                            equipment_tag="Zonal ICV",
+                            lineage=_build_lineage(
+                                ws_val, ws_frm, r, icv_col, table_name="production_wells_icv"
+                            ),
+                        )
+                    )
 
     def _extract_gas_or_water_well_checks(
         self, ws_val: Worksheet, ws_frm: Worksheet, table_name: str, result: ExtractionResult
@@ -626,6 +654,30 @@ class SampleFPSOExcelExtractor:
                             value_standard=None,
                             lineage=_build_lineage(
                                 ws_val, ws_frm, r, col_idx, table_name=table_name
+                            ),
+                        )
+                    )
+
+            # Track B: preserve Reason for Loss (col 5) and Comments / Actions (col 10) word-for-word.
+            well_txt = str(ws_val.cell(r, 3).value).strip() if ws_val.cell(r, 3).value else None
+            equip_txt = str(ws_val.cell(r, 4).value).strip() if ws_val.cell(r, 4).value else None
+            for col_idx, default_cat, label in (
+                (5, "loss_reason", "Reason for Loss"),
+                (10, "loss_action", "Comments / Actions"),
+            ):
+                note_cell = ws_val.cell(r, col_idx)
+                if note_cell.value is not None and str(note_cell.value).strip():
+                    raw_note = str(note_cell.value)
+                    result.notes.append(
+                        ExtractedNote(
+                            category=categorize_note(raw_note, default_category=default_cat),
+                            section_name=f"{fluid_type.title()} Losses ({label}, Rank {int(rank_num)})",
+                            report_date=result.report_date,
+                            raw_text=raw_note,
+                            well_name=well_txt,
+                            equipment_tag=equip_txt,
+                            lineage=_build_lineage(
+                                ws_val, ws_frm, r, col_idx, table_name=f"{table_name}_notes"
                             ),
                         )
                     )

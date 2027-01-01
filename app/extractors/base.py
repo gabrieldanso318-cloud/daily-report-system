@@ -1,9 +1,7 @@
-"""Shared data contracts for all report extractors (Excel, Digital PDF, OCR).
+"""Shared data contracts for all report extractors (Excel, Digital PDF, Scanned OCR).
 
-Every facility/layout adapter translates its raw report into a uniform list of
-`ExtractedItem` objects carrying exact source lineage. That way the Validation
-Engine (Stage 3), Review Queue (Stage 4), and Dashboards (Stage 5) never need
-to know how the original spreadsheet or PDF was laid out.
+Track A (`items`): Numerical data & structured loss attributes — checked & gated.
+Track B (`notes`): Verbatim operational descriptions — NEVER rewritten or summarized.
 """
 
 from dataclasses import dataclass, field
@@ -33,14 +31,14 @@ class LineageInfo:
 
 @dataclass(frozen=True)
 class ExtractedItem:
-    """One extracted numerical value (or structured loss attribute) with full lineage.
+    """Track A: One extracted numerical value (or structured loss field) with lineage.
 
     `target_table` values:
     - "field_daily_metrics" : canonical field-level figure
     - "well_daily_metrics"  : canonical well-level figure
     - "loss_events"         : canonical loss row entry (entity_key groups row fields)
     - "cross_check"         : duplicate/total/pivot figure kept ONLY to verify
-                              consistency in Stage 3 without double-counting!
+                              consistency without double-counting
     """
 
     target_table: str
@@ -55,6 +53,19 @@ class ExtractedItem:
     lineage: LineageInfo
 
 
+@dataclass(frozen=True)
+class ExtractedNote:
+    """Track B: One verbatim written operational note preserved word-for-word."""
+
+    category: str
+    section_name: str
+    report_date: date
+    raw_text: str  # NEVER altered, rewritten, or summarized
+    lineage: LineageInfo
+    well_name: str | None = None
+    equipment_tag: str | None = None
+
+
 @dataclass
 class ExtractionResult:
     """Complete output returned by a single report extraction run."""
@@ -62,7 +73,9 @@ class ExtractionResult:
     facility_code: str
     report_date: date
     extractor_name: str
+    file_type_detected: str = "xlsx"  # "xlsx" | "pdf_digital" | "pdf_scanned"
     items: list[ExtractedItem] = field(default_factory=list)
+    notes: list[ExtractedNote] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     @property
@@ -81,5 +94,5 @@ class ReportExtractor(Protocol):
     facility_code: str
 
     def extract(self, file_path: Path) -> ExtractionResult:
-        """Read `file_path` and return standardized items with full source lineage."""
+        """Read `file_path` and return standardized Track A items & Track B notes."""
         ...

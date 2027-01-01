@@ -139,7 +139,7 @@ def test_ingestion_quarantines_data_and_deduplicates_reupload(stage2_env):
         )
         lineage_count = session.scalar(select(func.count(DataLineage.id)))
         assert pending_count == summary1.canonical_staged_count + summary1.cross_check_count
-        assert lineage_count == pending_count
+        assert lineage_count == pending_count + summary1.notes_stored_count
 
         # Vault file integrity matches stored SourceDocument fingerprint.
         doc = session.get(SourceDocument, summary1.source_document_id)
